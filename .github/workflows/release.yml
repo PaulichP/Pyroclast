@@ -1,0 +1,491 @@
+# Automated native GitHub Releases of Pyroclast (prototype for issue #212).
+#
+# - Pushing a `v*` tag builds the Linux archives for all RDNA families (a tag
+#   containing `-test.` builds only `gfx1100` and is marked prerelease) and
+#   publishes/refreshes the GitHub release.
+# - `workflow_dispatch` lets you pick the tag, the Linux target set and whether
+#   to build the Linux HIP runtime tarball and the draft Windows x64 archive.
+# - Everything is built in the exact pinned ROCm image used by Dockerfile:
+#   no Pyroclast code or kernels are compiled on the host.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (empty means v<Cargo.toml version>)"
+        required: false
+        type: string
+        default: ""
+      targets:
+        description: "Linux GPU targets to build"
+        required: true
+        type: choice
+        options:
+          - gfx1100
+          - families
+          - all
+        default: gfx1100
+      build_windows:
+        description: "Also build the draft Windows x64 archive (needs the AMD HIP SDK on the runner)"
+        required: true
+        type: boolean
+        default: false
+      build_runtime:
+        description: "Also build the minimal Linux HIP runtime tarball"
+        required: true
+        type: boolean
+        default: true
+      prerelease:
+        description: "Publish as prerelease (forced on for -test., -alpha, -beta, -rc tags)"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      build_runtime: ${{ steps.plan.outputs.build_runtime }}
+      build_windows: ${{ steps.plan.outputs.build_windows }}
+      windows_name: ${{ steps.plan.outputs.windows_name }}
+      windows_chips: ${{ steps.plan.outputs.windows_chips }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve tag, prerelease flag and target matrix
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_BUILD_WINDOWS: ${{ inputs.build_windows }}
+          INPUT_BUILD_RUNTIME: ${{ inputs.build_runtime }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)
+          if [ -z "$version" ]; then
+            echo "could not read version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+            targets="families"
+            build_runtime="true"
+            build_windows="false"
+            prerelease="false"
+            case "$tag" in
+              *-test.*)
+                targets="gfx1100"
+                prerelease="true"
+                ;;
+              *-alpha*|*-beta*|*-rc*)
+                prerelease="true"
+                ;;
+            esac
+          else
+            tag="${INPUT_TAG:-}"
+            if [ -z "$tag" ]; then
+              tag="v$version"
+            fi
+            targets="${INPUT_TARGETS:-gfx1100}"
+            build_runtime="${INPUT_BUILD_RUNTIME:-true}"
+            build_windows="${INPUT_BUILD_WINDOWS:-false}"
+            prerelease="${INPUT_PRERELEASE:-true}"
+          fi
+
+          # Automatically mark experimental/test tags as prereleases, even if
+          # the dispatch input asked for a full release.
+          case "$tag" in
+            *-test.*|*-alpha*|*-beta*|*-rc*)
+              prerelease="true"
+              ;;
+          esac
+
+          case "$targets" in
+            gfx1100)
+              matrix='[{"name":"gfx1100","chips":"gfx1100"}]'
+              windows_name="gfx1100"
+              windows_chips="gfx1100"
+              ;;
+            families)
+              matrix='[{"name":"gfx103x","chips":"gfx1030,gfx1031,gfx1032"},{"name":"gfx110x","chips":"gfx1100,gfx1101,gfx1102,gfx1103"},{"name":"gfx115x","chips":"gfx1150,gfx1151,gfx1152,gfx1153"},{"name":"gfx120x","chips":"gfx1200,gfx1201"}]'
+              windows_name="all"
+              windows_chips="all"
+              ;;
+            all)
+              matrix='[{"name":"all","chips":"all"}]'
+              windows_name="all"
+              windows_chips="all"
+              ;;
+            *)
+              echo "unknown targets: $targets" >&2
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+            echo "matrix=$matrix"
+            echo "build_runtime=$build_runtime"
+            echo "build_windows=$build_windows"
+            echo "windows_name=$windows_name"
+            echo "windows_chips=$windows_chips"
+          } >> "$GITHUB_OUTPUT"
+          echo "tag=$tag version=$version targets=$targets prerelease=$prerelease build_runtime=$build_runtime build_windows=$build_windows"
+
+  build-linux:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+    env:
+      ROCM_IMAGE: rocm/dev-ubuntu-24.04:10.2.0-full@sha256:21801c0ba1bc4aba31f81ab11fe576c43daa7f2c7f42bac7baaa4d2f75273f86
+      TAG: ${{ needs.plan.outputs.tag }}
+      NAME: ${{ matrix.name }}
+      CHIPS: ${{ matrix.chips }}
+    steps:
+      - name: Make room, the ROCm image needs more than 30 GB while it is unpacked
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .ci-cache/cargo
+            .ci-cache/rustup
+          key: linux-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            linux-cargo-
+      - name: Cache compiled GPU kernels (ccache)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/ccache
+          key: linux-ccache-${{ matrix.name }}-${{ hashFiles('rust-toolchain.toml', 'build.rs', 'kernels/**') }}
+          restore-keys: |
+            linux-ccache-${{ matrix.name }}-
+      - name: Build and smoke-test inside the pinned ROCm container
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-cache/ccache .ci-cache/cargo .ci-cache/rustup
+          docker pull "$ROCM_IMAGE"
+          docker run --rm \
+            -e RUSTUP_HOME=/rustup \
+            -e CARGO_HOME=/cargo \
+            -e CCACHE_DIR=/ccache \
+            -e PYROCLAST_ROCM=/opt/rocm/core-10.2 \
+            -e PYROCLAST_CHIPS="$CHIPS" \
+            -e PATH=/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            -v "$PWD:/build" \
+            -v "$PWD/.ci-cache/cargo:/cargo" \
+            -v "$PWD/.ci-cache/rustup:/rustup" \
+            -v "$PWD/.ci-cache/ccache:/ccache" \
+            -w /build \
+            "$ROCM_IMAGE" \
+            bash -c '
+              set -euo pipefail
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ccache
+              rm -rf /var/lib/apt/lists/*
+              if ! command -v rustup >/dev/null 2>&1; then
+                curl -sSfL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+              fi
+              rustup toolchain install
+              ccache -z
+              cargo build --release --locked
+              ccache -s
+              ./target/release/pyroclast --version
+            '
+          # Files written inside the root container must belong to the runner
+          # again so the cache post-step and packaging can read/chown them.
+          sudo chown -R "$(id -u):$(id -g)" target .ci-cache
+      - name: Package Linux archive
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/package-pyroclast-${TAG}-linux-x86_64-${NAME}"
+          rm -rf "$stage"
+          mkdir -p "$stage" dist
+          cp target/release/pyroclast "$stage/pyroclast"
+          chmod +x "$stage/pyroclast"
+          cp LICENSE README.md "$stage/"
+          tar -C "$stage" -czf "dist/pyroclast-${TAG}-linux-x86_64-${NAME}.tar.gz" pyroclast LICENSE README.md
+          tar -tzvf "dist/pyroclast-${TAG}-linux-x86_64-${NAME}.tar.gz"
+          sha256sum "dist/pyroclast-${TAG}-linux-x86_64-${NAME}.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pyroclast-linux-${{ matrix.name }}
+          path: dist/pyroclast-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux-runtime:
+    needs: plan
+    if: needs.plan.outputs.build_runtime == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ROCM_IMAGE: rocm/dev-ubuntu-24.04:10.2.0-full@sha256:21801c0ba1bc4aba31f81ab11fe576c43daa7f2c7f42bac7baaa4d2f75273f86
+      BASE_IMAGE: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+    steps:
+      - name: Make room, the ROCm image needs more than 30 GB while it is unpacked
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+          df -h /
+      - name: Pull the pinned ROCm image
+        run: docker pull "$ROCM_IMAGE"
+      - name: Extract the minimal HIP runtime libraries
+        run: |
+          set -euo pipefail
+          stage="stage/pyroclast-hip-runtime-rocm-10.2.0"
+          rm -rf "$stage"
+          mkdir -p "$stage/rocm/lib"
+          docker run --rm \
+            -v "$PWD/$stage/rocm:/out" \
+            "$ROCM_IMAGE" \
+            bash -c '
+              set -euo pipefail
+              cd /opt/rocm/core-10.2/lib
+              cp -a libamdhip64.so* libhsa-runtime64.so* libamd_comgr.so* \
+                    libhsa-amd-aqlprofile64.so* librocprofiler-register.so* \
+                    librocm_kpack.so* rocm_sysdeps /out/lib/
+            '
+          sudo chown -R "$(id -u):$(id -g)" "$stage"
+          find "$stage/rocm/lib" -maxdepth 2 -printf '%M %s %p\n' | sort
+      - name: Verify dependencies in clean ubuntu:24.04
+        run: |
+          set -euo pipefail
+          stage="stage/pyroclast-hip-runtime-rocm-10.2.0"
+          docker pull "$BASE_IMAGE"
+          docker run --rm -v "$PWD/$stage:/test:ro" "$BASE_IMAGE" bash -c '
+            set -u
+            export LD_LIBRARY_PATH=/test/rocm/lib:/test/rocm/lib/rocm_sysdeps
+            fail=0
+            for f in /test/rocm/lib/*.so* /test/rocm/lib/rocm_sysdeps/*.so*; do
+              [ -f "$f" ] || continue
+              out=$(ldd "$f" 2>&1 || true)
+              missing=$(printf "%s\n" "$out" | grep "not found" | sed "s/^[[:space:]]*//; s/ =>.*//" | sort -u || true)
+              if [ -n "$missing" ]; then
+                echo "=== $f ==="
+                for lib in $missing; do
+                  case "$lib" in
+                    libamdhip64.so*|libhsa-runtime64.so*|libamd_comgr.so*|libhsa-amd-aqlprofile64.so*|librocprofiler-register.so*|librocm_kpack.so*)
+                      echo "FATAL: missing ROCm/HSA/comgr library $lib needed by $f"
+                      fail=1
+                      ;;
+                    *)
+                      echo "note: optional/system library $lib not present in clean ubuntu:24.04"
+                      ;;
+                  esac
+                done
+              fi
+            done
+            if [ "$fail" -ne 0 ]; then
+              echo "One or more ROCm/HSA/comgr libraries are missing from the runtime bundle."
+              exit 1
+            fi
+            echo "No missing ROCm/HSA/comgr libraries."
+          '
+      - name: Report RUNPATH/RPATH with readelf
+        run: |
+          set -euo pipefail
+          stage="stage/pyroclast-hip-runtime-rocm-10.2.0"
+          if command -v readelf >/dev/null 2>&1; then
+            find "$stage/rocm/lib" -name '*.so*' -type f -print0 | sort -z | xargs -0 -r -n1 sh -c '
+              echo "=== $1 ==="
+              readelf -d "$1" | grep -E "NEEDED|RUNPATH|RPATH" || true
+            ' sh
+          else
+            echo "readelf not available on the runner; skipping RUNPATH/RPATH check"
+          fi
+      - name: Package runtime archive
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar -C stage/pyroclast-hip-runtime-rocm-10.2.0 -czf dist/pyroclast-hip-runtime-rocm-10.2.0-linux-x86_64.tar.gz rocm
+          tar -tzf dist/pyroclast-hip-runtime-rocm-10.2.0-linux-x86_64.tar.gz | head -n 30
+          sha256sum dist/pyroclast-hip-runtime-rocm-10.2.0-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pyroclast-hip-runtime-linux
+          path: dist/pyroclast-hip-runtime-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # DRAFT / opt-in: GitHub-hosted windows-latest does not ship the AMD HIP SDK
+  # (clang++ and bitcode), so this job needs a runner with ROCm 10.2 / HIP SDK
+  # installed (set PYROCLAST_ROCM or use the default AMD installer folder).
+  # It fails clearly when the SDK cannot be found instead of shipping a binary
+  # that cannot load its GPU kernels.
+  build-windows-draft:
+    needs: plan
+    if: needs.plan.outputs.build_windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      NAME: ${{ needs.plan.outputs.windows_name }}
+      PYROCLAST_CHIPS: ${{ needs.plan.outputs.windows_chips }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            Invoke-WebRequest -Uri "https://win.rustup.rs/x86_64" -OutFile "$env:TEMP\rustup-init.exe"
+            & "$env:TEMP\rustup-init.exe" -y --profile minimal --default-toolchain none
+            "CARGO_HOME=$env:USERPROFILE\.cargo" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "RUSTUP_HOME=$env:USERPROFILE\.rustup" | Out-File -FilePath $env:GITHUB_ENV -Append
+            $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+          }
+          rustup toolchain install
+          rustc --version
+      - name: Locate AMD HIP SDK / ROCm
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "PYROCLAST_ROCM before resolution: '$env:PYROCLAST_ROCM'"
+          $candidates = @()
+          if ($env:PYROCLAST_ROCM) { $candidates += $env:PYROCLAST_ROCM }
+          $candidates += (Join-Path (Split-Path (Get-Location) -Parent) "rocm-10.2")
+          $candidates += "C:\Program Files\AMD\ROCm\core-10.2"
+          $candidates += "C:\opt\rocm\core-10.2"
+          if (Test-Path "C:\Program Files\AMD\ROCm") {
+            $candidates += (Get-ChildItem "C:\Program Files\AMD\ROCm" -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            $candidates += (Get-ChildItem "C:\Program Files\AMD\ROCm" -Directory -Recurse -Depth 2 -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+          }
+          $found = $null
+          foreach ($dir in ($candidates | Where-Object { $_ } | Select-Object -Unique)) {
+            $clang = @(
+              (Join-Path $dir "lib\llvm\bin\clang++.exe"),
+              (Join-Path $dir "bin\clang++.exe")
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($clang) { $found = $dir; break }
+          }
+          if (-not $found) {
+            Write-Host "::error::AMD HIP SDK / ROCm not found. Install ROCm 10.2 for Windows (clang++ plus amdgcn bitcode) on this runner or set PYROCLAST_ROCM to its folder. GitHub-hosted windows-latest does not include the AMD HIP SDK; this draft job is intended for a self-hosted runner or one with the SDK installed."
+            exit 1
+          }
+          Write-Host "Using ROCm at: $found"
+          "PYROCLAST_ROCM=$found" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Build with cargo build --release --locked
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "PYROCLAST_ROCM=$env:PYROCLAST_ROCM PYROCLAST_CHIPS=$env:PYROCLAST_CHIPS"
+          cargo build --release --locked
+      - name: Smoke-test binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\target\release\pyroclast.exe --version
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $env:RUNNER_TEMP "pyroclast-$env:TAG-windows-x64-$env:NAME"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\pyroclast.exe (Join-Path $stage "pyroclast.exe")
+          Copy-Item LICENSE, README.md $stage
+          $zip = "dist\pyroclast-$env:TAG-windows-x64-$env:NAME.zip"
+          Remove-Item $zip -ErrorAction SilentlyContinue
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
+          Get-FileHash $zip -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pyroclast-windows-${{ needs.plan.outputs.windows_name }}
+          path: dist/pyroclast-*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [plan, build-linux, build-linux-runtime, build-windows-draft]
+    if: always() && needs.plan.result == 'success' && needs.build-linux.result == 'success' && (needs.build-linux-runtime.result == 'success' || needs.build-linux-runtime.result == 'skipped') && (needs.build-windows-draft.result == 'success' || needs.build-windows-draft.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts into dist/
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          files=( *.tar.gz *.zip )
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release archives were downloaded" >&2
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${files[@]}" | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh .
+      - name: Publish or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          assets=( *.tar.gz *.zip SHA256SUMS.txt )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; replacing assets with --clobber"
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --prerelease
+            else
+              gh release edit "$TAG" --prerelease=false
+            fi
+          else
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release create "$TAG" "${assets[@]}" \
+                --title "Pyroclast $TAG" \
+                --prerelease \
+                --notes "Experimental/test build of Pyroclast $TAG. Linux archives are per RDNA family; pick the one matching your Radeon card. See README.md and docs/HARDWARE.md for supported cards."
+            else
+              gh release create "$TAG" "${assets[@]}" \
+                --title "Pyroclast $TAG" \
+                --generate-notes
+            fi
+          fi
+          gh release view "$TAG" --json tagName,isPrerelease,assets --jq '{tag: .tagName, prerelease: .isPrerelease, assets: [.assets[].name]}'
