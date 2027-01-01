@@ -140,6 +140,14 @@ pub fn rocm_dir() -> Option<PathBuf> {
     #[cfg(not(windows))] {
         exe.ancestors().map(|a| a.join("rocm")).find(|p| hip_library_in(p).is_some())
             .or_else(|| std::iter::once(PathBuf::from("/opt/rocm")).chain(["HIP_PATH", "ROCM_PATH"].iter().filter_map(std::env::var_os).map(PathBuf::from)).find(|p| hip_library_in(p).is_some()))
+            .or_else(|| {
+                // a minimal runtime downloaded by Pyroclast itself
+                let mut dirs = vec![];
+                if let Some(d) = std::env::var_os("PYROCLAST_DATA_DIR").filter(|v| !v.is_empty()) { dirs.push(PathBuf::from(d).join("rocm")); }
+                if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) { dirs.push(PathBuf::from(d).join("pyroclast").join("rocm")); }
+                if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) { dirs.push(PathBuf::from(h).join(".local").join("share").join("pyroclast").join("rocm")); }
+                dirs.into_iter().find(|p| hip_library_in(p).is_some())
+            })
     }
 }
 
@@ -280,7 +288,8 @@ pub fn init(want: Option<usize>) -> Result<(), String> {
         if m.is_null() {
             let why = unsafe { dlerror() };
             let why = if why.is_null() { "unknown error".into() } else { unsafe { CStr::from_ptr(why) }.to_string_lossy().into_owned() };
-            return Err(format!("cannot load {} ({why})", lib.display()));
+            let hint = lib.parent().and_then(|p| p.parent()).filter(|_| !lib.is_absolute() || why.contains("cannot open shared object file")).map(|d| format!("\nIf the runtime needs libraries beside it, set LD_LIBRARY_PATH={}:$LD_LIBRARY_PATH", d.join("lib").display())).unwrap_or_default();
+            return Err(format!("cannot load {} ({why}){hint}", lib.display()));
         }
         m
     };
