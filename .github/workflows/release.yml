@@ -278,6 +278,7 @@ jobs:
               cp -a libamdhip64.so* libhsa-runtime64.so* libamd_comgr.so* \
                     libhsa-amd-aqlprofile64.so* librocprofiler-register.so* \
                     librocm_kpack.so* rocm_sysdeps /out/lib/
+              rm -rf /out/lib/rocm_sysdeps/share /out/lib/rocm_sysdeps/include /out/lib/rocm_sysdeps/lib/cmake /out/lib/rocm_sysdeps/lib/pkgconfig
             '
           sudo chown -R "$(id -u):$(id -g)" "$stage"
           find "$stage/rocm/lib" -maxdepth 2 -printf '%M %s %p\n' | sort
@@ -332,7 +333,8 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           tar -C stage/pyroclast-hip-runtime-rocm-10.2.0 -czf dist/pyroclast-hip-runtime-rocm-10.2.0-linux-x86_64.tar.gz rocm
-          tar -tzf dist/pyroclast-hip-runtime-rocm-10.2.0-linux-x86_64.tar.gz | head -n 30
+          tar -tzf dist/pyroclast-hip-runtime-rocm-10.2.0-linux-x86_64.tar.gz | sed -n '1,30p'
+          ls -lh dist/pyroclast-hip-runtime-rocm-10.2.0-linux-x86_64.tar.gz
           sha256sum dist/pyroclast-hip-runtime-rocm-10.2.0-linux-x86_64.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
